@@ -5,8 +5,18 @@ const http = require("node:http");
 
 const PORT = Number(process.env.PORT || 3000);
 const ALLOWED_ORIGIN = "https://garjevitthal.github.io";
+
 const CACHE_MS = 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10000;
+const CHAT_TIMEOUT_MS = 30000;
+
+const MAX_CHAT_BODY = 12000;
+const MAX_MESSAGE_LENGTH = 2000;
+const CHAT_LIMIT = 10;
+const CHAT_WINDOW_MS = 60000;
+
+const GEMINI_MODEL =
+  process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
 const FEEDS = [
   {
@@ -22,7 +32,9 @@ const FEEDS = [
 let cache = { expiresAt: 0, data: null };
 let refreshPromise = null;
 
-function send(res, status, data, origin) {
+const chatRequests = new Map();
+
+function send(res, status, data, origin = "") {
   const headers = {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -39,6 +51,10 @@ function send(res, status, data, origin) {
   res.writeHead(status, headers);
   res.end(JSON.stringify(data));
 }
+
+// ------------------------------
+// XML ALERT HELPERS
+// ------------------------------
 
 function decodeXml(value = "") {
   return String(value)
@@ -66,6 +82,7 @@ function tagValue(block, tag) {
     `<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}\\s*>`,
     "i"
   ));
+
   return match ? decodeXml(match[1]) : "";
 }
 
@@ -73,11 +90,13 @@ function getLink(block) {
   const atom = block.match(
     /<link\b[^>]*href=["']([^"']+)["'][^>]*\/?>/i
   );
+
   if (atom) return decodeXml(atom[1]);
 
   const rss = block.match(
     /<link\b[^>]*>([\s\S]*?)<\/link\s*>/i
   );
+
   return rss ? decodeXml(rss[1]) : "";
 }
 
@@ -120,7 +139,8 @@ function parseFeed(xml, source) {
       id: id.slice(0, 500),
       title: title.slice(0, 300),
       description: description
-        .replace(/<[^>]*>/g, " ").slice(0, 1200),
+        .replace(/<[^>]*>/g, " ")
+        .slice(0, 1200),
       link,
       publishedAt: publishedAt.slice(0, 100),
       source: source.name
@@ -128,10 +148,16 @@ function parseFeed(xml, source) {
   }).filter(item => item.title);
 }
 
+// ------------------------------
+// OFFICIAL ALERT FETCHING
+// ------------------------------
+
 async function fetchFeed(source) {
   const controller = new AbortController();
+
   const timer = setTimeout(
-    () => controller.abort(), REQUEST_TIMEOUT_MS
+    () => controller.abort(),
+    REQUEST_TIMEOUT_MS
   );
 
   try {
@@ -157,14 +183,17 @@ async function fetchFeed(source) {
       ok: true,
       alerts: parseFeed(xml, source)
     };
+
   } catch (error) {
     return {
       source: source.name,
       ok: false,
       error: error.name === "AbortError"
-        ? "Request timed out" : error.message,
+        ? "Request timed out"
+        : error.message,
       alerts: []
     };
+
   } finally {
     clearTimeout(timer);
   }
@@ -194,7 +223,9 @@ async function getAlerts() {
       count: alerts.length,
       alerts: alerts.slice(0, 60),
       sources: results.map(({ source, ok, error }) => ({
-        source, ok, ...(error ? { error } : {})
+        source,
+        ok,
+        ...(error ? { error } : {})
       })),
       message: working.length
         ? "Official feeds checked. Confirm urgent warnings with the source authority."
@@ -216,35 +247,240 @@ async function getAlerts() {
   }
 }
 
-const server = http.createServer(async (req, res) => {
-  const origin = req.headers.origin || "";
-  const url = new URL(
-    req.url, `http://${req.headers.host || "localhost"}`
+// ------------------------------
+// CHAT RATE LIMIT
+// ------------------------------
+
+function checkChatLimit(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+
+  const ip = (
+    typeof forwarded === "string"
+      ? forwarded.split(",")[0].trim()
+      : req.socket.remoteAddress || "unknown"
+  ).slice(0, 100);
+
+  const now = Date.now();
+  const previous = chatRequests.get(ip);
+
+  if (
+    !previous ||
+    now - previous.startedAt >= CHAT_WINDOW_MS
+  ) {
+    chatRequests.set(ip, {
+      startedAt: now,
+      count: 1
+    });
+
+    return true;
+  }
+
+  if (previous.count >= CHAT_LIMIT) {
+    return false;
+  }
+
+  previous.count++;
+  return true;
+}
+
+// ------------------------------
+// GEMINI AI CHAT
+// ------------------------------
+
+async function handleChat(req, res, origin) {
+  const apiKey = process.env.GEMINI_API_KEY;
+
+  if (!apiKey) {
+    return send(res, 503, {
+      error: "AI assistant is not configured."
+    }, origin);
+  }
+
+  if (!checkChatLimit(req)) {
+    return send(res, 429, {
+      error: "Too many messages. Please try again in a minute."
+    }, origin);
+  }
+
+  let raw = "";
+
+  try {
+    for await (const chunk of req) {
+      raw += chunk.toString();
+
+      if (raw.length > MAX_CHAT_BODY) {
+        return send(res, 413, {
+          error: "Message is too large."
+        }, origin);
+      }
+    }
+  } catch {
+    return send(res, 400, {
+      error: "Could not read message."
+    }, origin);
+  }
+
+  let body;
+
+  try {
+    body = JSON.parse(raw || "{}");
+  } catch {
+    return send(res, 400, {
+      error: "Invalid JSON."
+    }, origin);
+  }
+
+  const message = typeof body.message === "string"
+    ? body.message.trim()
+    : "";
+
+  if (!message || message.length > MAX_MESSAGE_LENGTH) {
+    return send(res, 400, {
+      error: "Enter a message up to 2000 characters."
+    }, origin);
+  }
+
+  const controller = new AbortController();
+
+  const timer = setTimeout(
+    () => controller.abort(),
+    CHAT_TIMEOUT_MS
   );
 
+  try {
+    const response = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
+      {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": apiKey
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{
+              text:
+                "You are LifeGuard AI, a careful safety information assistant for India. " +
+                "Give clear, short and age-appropriate safety guidance. " +
+                "For immediate danger in India, advise calling emergency number 112 " +
+                "and following emergency responders. " +
+                "Do not diagnose or replace professional help. " +
+                "Never ask for passwords, API keys or private addresses."
+            }]
+          },
+          contents: [{
+            role: "user",
+            parts: [{ text: message }]
+          }],
+          generationConfig: {
+            temperature: 0.4,
+            maxOutputTokens: 700
+          }
+        })
+      }
+    );
+
+    if (!response.ok) {
+      console.error("Gemini API error:", response.status);
+
+      return send(res, 502, {
+        error: "AI service could not answer. Please try again."
+      }, origin);
+    }
+
+    const data = await response.json();
+
+    const reply = (data.candidates || [])
+      .flatMap(candidate => candidate.content?.parts || [])
+      .map(part =>
+        typeof part.text === "string" ? part.text : ""
+      )
+      .join("\n")
+      .trim();
+
+    if (!reply) {
+      return send(res, 502, {
+        error: "AI returned an empty response."
+      }, origin);
+    }
+
+    return send(res, 200, { reply }, origin);
+
+  } catch (error) {
+    return send(res, 504, {
+      error: error.name === "AbortError"
+        ? "AI response timed out."
+        : "AI service is temporarily unavailable."
+    }, origin);
+
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ------------------------------
+// HTTP SERVER
+// ------------------------------
+
+const server = http.createServer(async (req, res) => {
+  const origin = req.headers.origin || "";
+
+  const url = new URL(
+    req.url,
+    `http://${req.headers.host || "localhost"}`
+  );
+
+  // CORS origin check
+  if (origin && origin !== ALLOWED_ORIGIN) {
+    return send(res, 403, {
+      error: "Origin not allowed"
+    });
+  }
+
+  // CORS preflight
   if (req.method === "OPTIONS") {
-    if (origin && origin !== ALLOWED_ORIGIN) {
-      return send(res, 403, { error: "Origin not allowed" });
+    const isChat = url.pathname === "/api/chat";
+    const isAlerts = url.pathname === "/api/alerts";
+
+    if (!isChat && !isAlerts) {
+      return send(res, 403, {
+        error: "Origin not allowed"
+      });
     }
 
     res.writeHead(204, {
       "Access-Control-Allow-Origin": ALLOWED_ORIGIN,
-      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Methods": isChat
+        ? "POST, OPTIONS"
+        : "GET, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type",
       "Access-Control-Max-Age": "86400",
       "Vary": "Origin"
     });
+
     return res.end();
   }
 
-  if (origin && origin !== ALLOWED_ORIGIN) {
-    return send(res, 403, { error: "Origin not allowed" }, origin);
+  // Gemini Chat route
+  if (url.pathname === "/api/chat") {
+    if (req.method !== "POST") {
+      return send(res, 405, {
+        error: "Method not allowed"
+      }, origin);
+    }
+
+    return handleChat(req, res, origin);
   }
 
+  // Existing routes are GET only
   if (req.method !== "GET") {
-    return send(res, 405, { error: "Method not allowed" }, origin);
+    return send(res, 405, {
+      error: "Method not allowed"
+    }, origin);
   }
 
+  // Health check
   if (url.pathname === "/health") {
     return send(res, 200, {
       name: "LifeGuard AI",
@@ -253,20 +489,30 @@ const server = http.createServer(async (req, res) => {
     }, origin);
   }
 
+  // Backend status
   if (url.pathname === "/api/status") {
     return send(res, 200, {
       name: "LifeGuard AI",
       status: "prototype",
-      privacy: "No personal data is collected or stored by this server"
+      privacy: "No personal data is collected or stored by this server",
+      ai: process.env.GEMINI_API_KEY
+        ? "configured"
+        : "not configured"
     }, origin);
   }
 
+  // Official alerts
   if (url.pathname === "/api/alerts") {
     try {
       const data = await getAlerts();
+
       return send(
-        res, data.status === "ok" ? 200 : 503, data, origin
+        res,
+        data.status === "ok" ? 200 : 503,
+        data,
+        origin
       );
+
     } catch {
       return send(res, 503, {
         status: "unavailable",
@@ -278,9 +524,17 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  return send(res, 404, { error: "Not found" }, origin);
+  return send(res, 404, {
+    error: "Not found"
+  }, origin);
 });
 
+// ------------------------------
+// START SERVER
+// ------------------------------
+
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`LifeGuard AI backend listening on port ${PORT}`);
+  console.log(
+    `LifeGuard AI backend listening on port ${PORT}`
+  );
 });
